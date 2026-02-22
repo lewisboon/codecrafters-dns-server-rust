@@ -12,6 +12,16 @@ impl DnsHeader {
     //
     // https://www.rfc-editor.org/rfc/rfc1035#section-4.1.1
     //
+    // There are 5 16-bit fields in the header. The remaining 16-bits is split into the following:
+    // 1 1111 1 1 1    1 111 1111
+    // │ │    │ │ │    │ │   └ RCODE
+    // │ │    │ │ │    │ └ Z
+    // │ │    │ │ │    └ RA
+    // │ │    │ │ └ RD
+    // │ │    │ └ TC
+    // │ │    └ AA
+    // │ └ OPCODE
+    // └ QR
     // Packet ID (ID) = 16 bits
     // Query/response indicator (QR) = 1 bit
     // Operaction code (OPCODE) = 4 bits
@@ -176,6 +186,42 @@ impl Display for DnsQuestion {
     }
 }
 
+struct DnsAnswer {
+    name: Vec<String>,
+    record_type: u16,
+    class: u16,
+    ttl: u32,
+    data_length: u16,
+    data: Vec<u8>
+}
+
+impl DnsAnswer {
+    fn new(name: Vec<String>, record_type: u16, class: u16, ttl: u32, data_length: u16, data: Vec<u8>) -> DnsAnswer {
+        DnsAnswer { name, record_type, class, ttl, data_length, data }
+    }
+
+    fn to_bytes(self) -> Vec<u8> {
+        let mut bytes = vec![];
+        for label in self.name {
+            bytes.push(label.len() as u8);
+            bytes.extend_from_slice(label.as_bytes());
+        }
+        bytes.push(0);
+        bytes.extend_from_slice(&self.record_type.to_be_bytes());
+        bytes.extend_from_slice(&self.class.to_be_bytes());
+        bytes.extend_from_slice(&self.ttl.to_be_bytes());
+        bytes.extend_from_slice(&self.data_length.to_be_bytes());
+        bytes.extend_from_slice(&self.data);
+        bytes
+    }
+}
+
+impl Display for DnsAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Answer[{}|{}|{}|{}|{}]", self.name.join("."), self.record_type, self.class, self.ttl, self.data_length)
+    }
+}
+
 fn main() {
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     println!("Logs from your program will appear here!");
@@ -195,14 +241,17 @@ fn main() {
                     println!("Received Question: {}", question);
                 }
 
-                let response = DnsHeader::new(1234, true, 0, false, false, false, false, 0, 0, 1, 0, 0, 0);
+                let response = DnsHeader::new(1234, true, 0, false, false, false, false, 0, 0, 1, 1, 0, 0);
                 let question_section = DnsQuestion::new(vec!("codecrafters".to_string(), "io".to_string()), 1, 1);
+                let answer_section = DnsAnswer::new(vec!("codecrafters".to_string(), "io".to_string()), 1, 1, 3600, 4, vec!(0x01, 0x02, 0x03, 0x04));
                 println!("Sending Response: {}", response);
                 println!("Sending Question: {}", question_section);
+                println!("Sending Answer: {}", answer_section);
 
                 let mut response_bytes = BytesMut::with_capacity(512);
                 response_bytes.extend_from_slice(&response.bytes);
                 response_bytes.extend_from_slice(question_section.to_bytes().as_slice());
+                response_bytes.extend_from_slice(answer_section.to_bytes().as_slice());
 
                 udp_socket
                     .send_to(response_bytes.iter().as_slice(), source)
