@@ -439,7 +439,13 @@ fn create_response(message: DnsMessage) -> Result<DnsMessage, DnsError> {
         response.header.response_code = 4;
     }
 
-    let answer = DnsResourceRecord::new(vec!("codecrafters".to_string(), "io".to_string()), 1, 1, 3600, 4, vec!(0x01, 0x02, 0x03, 0x04))?;
+    let question = message.questions[0].clone();
+
+    let answer = DnsResourceRecord::new(
+        question.name,
+        question.record_type,
+        question.record_type,
+        3600, 4, vec!(0x01, 0x02, 0x03, 0x04))?;
     response.add_answer(answer);
 
     Ok(response)
