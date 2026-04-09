@@ -146,7 +146,7 @@ impl DnsMessage {
         // Handle questions
         let mut questions = Vec::new();
         for _ in 0..header.question_count as usize {
-            let (question, bytes_processed) = match DnsQuestion::from_bytes(&bytes[bytes_index..]) {
+            let (question, bytes_processed) = match DnsQuestion::from_bytes(bytes, bytes_index) {
               Ok((question, bytes_processed)) => (question, bytes_processed),
               Err(e) => return Err(MessageParseError(Box::new(e)))
             };
@@ -157,7 +157,7 @@ impl DnsMessage {
         // Handle answers
         let mut answers = Vec::new();
         for _ in 0..header.answer_record_count as usize {
-            let (answer, bytes_processed) = match DnsResourceRecord::from_bytes(&bytes[bytes_index..]) {
+            let (answer, bytes_processed) = match DnsResourceRecord::from_bytes(bytes, bytes_index) {
                 Ok((answer, bytes_processed)) => (answer, bytes_processed),
                 Err(e) => return Err(MessageParseError(Box::new(e)))
             };
@@ -168,9 +168,9 @@ impl DnsMessage {
         Ok((DnsMessage { header, questions, answers }, bytes_index))
     }
 
-    fn to_bytes(self) -> Vec<u8> {
+    fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = vec![];
-        bytes.extend_from_slice(self.header.to_bytes().as_slice());
+        bytes.extend_from_slice(self.header.clone().to_bytes().as_slice());
         for q in &self.questions {
             bytes.extend_from_slice(q.clone().to_bytes().as_slice());
         }
@@ -217,8 +217,6 @@ struct DnsHeader {
 }
 
 impl DnsHeader {
-    /// Creates a new DNS header with the aligned fields.
-    ///
     /// https://www.rfc-editor.org/rfc/rfc1035#section-4.1.1
     ///
     /// There are 5 16-bit fields in the header.
@@ -337,20 +335,22 @@ impl DnsQuestion {
     }
 
     /// Parses a DNS question from a byte slice
-    fn from_bytes(bytes: &[u8]) -> Result<(DnsQuestion, usize), DnsError> {
+    ///
+    /// Returns the parsed question and the number of bytes processed
+    fn from_bytes(bytes: &[u8], start: usize) -> Result<(DnsQuestion, usize), DnsError> {
         if bytes.is_empty() {
             return Err(DnsError::BufferTooShort);
         }
 
-        let mut index = 0;
-        let (labels, bytes_processed) = get_labels(&bytes[index..])?;
+        let mut index = start;
+        let (labels, bytes_processed) = get_labels(bytes, index)?;
         index += bytes_processed;
 
         let record_type = u16::from_be_bytes([bytes[index], bytes[index + 1]]);
         index += 2;
         let record_class = u16::from_be_bytes([bytes[index], bytes[index + 1]]);
         index += 2;
-        Ok((DnsQuestion { name: labels, record_type, record_class }, index))
+        Ok((DnsQuestion { name: labels, record_type, record_class }, index-start))
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -403,9 +403,13 @@ impl DnsResourceRecord {
         bytes
     }
 
-    fn from_bytes(bytes: &[u8]) -> Result<(DnsResourceRecord, usize), DnsError> {
-        let mut index = 0;
-        let (labels, bytes_processed) = get_labels(&bytes[index..])?;
+    /// Parses a DNS resource record from a byte slice
+    /// Due to message compression, the entire message bytes must be available to this function.
+    ///
+    /// Returns the parsed resource record and the number of bytes processed
+    fn from_bytes(bytes: &[u8], start: usize) -> Result<(DnsResourceRecord, usize), DnsError> {
+        let mut index = start;
+        let (labels, bytes_processed) = get_labels(&bytes, index)?;
         index += bytes_processed;
 
         let record_type = u16::from_be_bytes([bytes[index], bytes[index + 1]]);
@@ -418,7 +422,7 @@ impl DnsResourceRecord {
         index += 2;
         let data = bytes[index..index + data_length as usize].to_vec();
         index += data_length as usize;
-        Ok((DnsResourceRecord { name: labels, record_type, class: record_class, ttl, data_length, data }, index))
+        Ok((DnsResourceRecord { name: labels, record_type, class: record_class, ttl, data_length, data }, index-start))
     }
 }
 
@@ -438,15 +442,14 @@ fn create_response(message: DnsMessage) -> Result<DnsMessage, DnsError> {
     } else {
         response.header.response_code = 4;
     }
-
-    let question = message.questions[0].clone();
-
-    let answer = DnsResourceRecord::new(
-        question.name,
-        question.record_type,
-        question.record_type,
-        3600, 4, vec!(0x01, 0x02, 0x03, 0x04))?;
-    response.add_answer(answer);
+    for question in message.questions.iter() {
+        let answer = DnsResourceRecord::new(
+            question.name.clone(),
+            question.record_type,
+            question.record_type,
+            3600, 4, vec!(0x01, 0x02, 0x03, 0x04))?;
+        response.add_answer(answer);
+    }
 
     Ok(response)
 }
@@ -506,31 +509,42 @@ fn main() {
 }
 
 /// Parses a DNS label from bytes and returns the label and the number of bytes processed.
-fn get_labels(bytes: &[u8]) -> Result<(Vec<String>, usize), DnsError> {
+/// Return the labels and the number of bytes processed
+fn get_labels(bytes: &[u8], start: usize) -> Result<(Vec<String>, usize), DnsError> {
     if bytes.is_empty() {
         return Err(DnsError::LabelFormatError("DNS label bytes cannot be empty".to_string()));
     }
     let mut labels = vec![];
-    let mut index = 0;
+    let mut index = start;
     loop {
         if index >= bytes.len() {
             return Err(DnsError::LabelMissingNullTerminator);
         }
         let label_length = bytes[index];
-        index += 1;
-        if label_length == 0 {
+        // If the first two bits are 11, then the label is compressed.
+        if label_length & 0b1100_0000 == 0b1100_0000 {
+            let pointer = u16::from_be_bytes([bytes[index] & 0b0011_1111, bytes[index + 1]]);
+            let pointer_labels = get_labels(bytes, pointer as usize)?;
+            labels.extend_from_slice(pointer_labels.0.as_slice());
+            index += 2;
             break;
+        } else {
+            index += 1;
+            if label_length == 0 {
+                break;
+            }
+            let label =  String::from_utf8_lossy(&bytes[index..index + label_length as usize]).to_string();
+            labels.push(label);
+            index += label_length as usize;
         }
-        let label =  String::from_utf8_lossy(&bytes[index..index + label_length as usize]).to_string();
-        labels.push(label);
-        index += label_length as usize;
     }
-    Ok((labels, index))
+    // we have to make sure we return the index minus the start position
+    Ok((labels, index-start))
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::{get_labels, DnsResourceRecord, DnsHeader, DnsQuestion, DnsError};
+    use crate::{get_labels, DnsResourceRecord, DnsQuestion, DnsError};
 
     #[test]
     fn testing_representation() {
@@ -544,7 +558,7 @@ mod tests {
     #[test]
     fn testing_labels() {
         let input = &[0x03, b'w', b'e', b'b', 0x06, b'g', b'o', b'o', b'g', b'l', b'e', 0x03, b'c', b'o', b'm', 0];
-        let result = get_labels(input);
+        let result = get_labels(input, 0);
         assert!(result.is_ok());
         if let Ok((labels, bytes_processed)) = result {
             assert_eq!(labels, vec!["web".to_string(), "google".to_string(), "com".to_string()]);
@@ -553,9 +567,20 @@ mod tests {
     }
 
     #[test]
+    fn testing_labels_compressed() {
+        // Note the last two bytes. The first one with 11 leading bits indicates compression. The following 14 bits are the pointer to the compressed label.
+        let input = &[0x03, b'w', b'e', b'b', 0x06, b'g', b'o', b'o', b'g', b'l', b'e', 0x03, b'c', b'o', b'm', 0, 0b1100_0000, 0b0000_0100];
+        let result = get_labels(input, 16);
+        assert!(result.is_ok());
+        if let Ok((labels, bytes_processed)) = result {
+            assert_eq!(labels, vec!["google".to_string(), "com".to_string()]);
+        }
+    }
+
+    #[test]
     fn testing_question_from_bytes_too_short() {
         let input = &[];
-        let result = DnsQuestion::from_bytes(input);
+        let result = DnsQuestion::from_bytes(input, 0);
         assert!(result.is_err());
         assert!(matches!(result, Err(DnsError::BufferTooShort)));
     }
@@ -567,7 +592,7 @@ mod tests {
             0x00, 0x01, // class
             0xab, 0xcd, 0xef // Random extra data
         ];
-        let result = DnsQuestion::from_bytes(input);
+        let result = DnsQuestion::from_bytes(input, 0);
         assert!(result.is_ok());
         if let Ok((question, bytes_processed)) = result {
             assert_eq!(question.name, vec!["web".to_string(), "google".to_string(), "com".to_string()]);
@@ -588,7 +613,7 @@ mod tests {
             0x00, 0x03, // data length
             b'h', b'i', b'!' // data
         ];
-        if let Ok((answer, bytes_processed)) = DnsResourceRecord::from_bytes(input) {
+        if let Ok((answer, bytes_processed)) = DnsResourceRecord::from_bytes(input, 0) {
             assert_eq!(answer.name, vec!["web".to_string(), "google".to_string(), "com".to_string()]);
             assert_eq!(answer.record_type, 1);
             assert_eq!(answer.class, 1);
