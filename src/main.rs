@@ -4,13 +4,11 @@
     clippy::panic
 )]
 
+use crate::DnsError::MessageParseError;
 use std::fmt::{Display, Formatter};
 #[allow(unused_imports)]
 use std::net::UdpSocket;
-use anyhow::Error;
-use bytes::BytesMut;
 use thiserror::Error;
-use crate::DnsError::MessageParseError;
 
 #[derive(Error, Debug, Clone)]
 pub enum DnsError {
@@ -19,6 +17,9 @@ pub enum DnsError {
 
     #[error("Invalid DNS opcode: {0}")]
     InvalidOpCode(u8),
+
+    #[error("Invalid DNS RCODE: {0}")]
+    InvalidRCode(u8),
 
     #[error("Invalid DNS QR indicator: {0}")]
     InvalidQRIndicator(u8),
@@ -39,9 +40,9 @@ pub enum DnsError {
 /// Query/Response Indicator
 #[derive(Debug, PartialEq, Clone)]
 enum QR {
-    ///
+    /// Indicates that this message is a query. Value is 0.
     Query,
-    ///
+    /// Indicates that this message is a response. Value is 1.
     Response
 }
 
@@ -108,14 +109,58 @@ impl OpCode {
 
 impl Display for OpCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RCode {
+    NoError,
+    FormatError,
+    ServerFailure,
+    NameError,
+    NotImplemented,
+    Refused,
+    Reserved(u8),
+}
+
+impl RCode {
+    fn value(&self) -> u8 {
         match *self {
-            OpCode::Query => write!(f, "QUERY"),
-            OpCode::IQuery => write!(f, "IQUERY"),
-            OpCode::Status => write!(f, "STATUS"),
-            OpCode::Reserved(byte) => write!(f, "RESERVED({})", byte)
+            RCode::NoError => 0,
+            RCode::FormatError => 1,
+            RCode::ServerFailure => 2,
+            RCode::NameError => 3,
+            RCode::NotImplemented => 4,
+            RCode::Refused => 5,
+            RCode::Reserved(byte) => byte,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Result<RCode, DnsError>{
+        // Max 4 bits
+        if byte > 15 {
+            return Err(DnsError::InvalidRCode(byte))
+        }
+        match byte {
+            0 => Ok(RCode::NoError),
+            1 => Ok(RCode::FormatError),
+            2 => Ok(RCode::ServerFailure),
+            3 => Ok(RCode::NameError),
+            4 => Ok(RCode::NotImplemented),
+            5 => Ok(RCode::Refused),
+            _ => Ok(RCode::Reserved(byte)),
         }
     }
 }
+
+impl Display for RCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+
 
 /// Represents a DNS message as per RFC 1035.
 #[derive(Debug, Clone)]
@@ -123,8 +168,8 @@ struct DnsMessage {
     header: DnsHeader,
     questions: Vec<DnsQuestion>,
     answers: Vec<DnsResourceRecord>,
-    // authorities
-    // additionals
+    authorities: Vec<DnsResourceRecord>,
+    additional: Vec<DnsResourceRecord>
 }
 
 impl DnsMessage {
@@ -165,7 +210,27 @@ impl DnsMessage {
             bytes_index += bytes_processed;
         }
 
-        Ok((DnsMessage { header, questions, answers }, bytes_index))
+        let mut authorities = Vec::new();
+        for _ in 0..header.authority_record_count as usize {
+            let (authority, bytes_processed) = match DnsResourceRecord::from_bytes(bytes, bytes_index) {
+                Ok((authority, bytes_processed)) => (authority, bytes_processed),
+                Err(e) => return Err(MessageParseError(Box::new(e)))
+            };
+            authorities.push(authority);
+            bytes_index += bytes_processed;
+        }
+
+        let mut additional = Vec::new();
+        for _ in 0..header.additional_record_count as usize {
+            let (authority, bytes_processed) = match DnsResourceRecord::from_bytes(bytes, bytes_index) {
+                Ok((authority, bytes_processed)) => (authority, bytes_processed),
+                Err(e) => return Err(MessageParseError(Box::new(e)))
+            };
+            additional.push(authority);
+            bytes_index += bytes_processed;
+        }
+
+        Ok((DnsMessage { header, questions, answers, authorities, additional }, bytes_index))
     }
 
     fn to_bytes(&self) -> Vec<u8> {
@@ -183,12 +248,18 @@ impl DnsMessage {
 
 impl Display for DnsMessage {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Message[Header: {}|Questions: {}|Answers: {}]", self.header, self.questions.len(), self.answers.len())?;
+        writeln!(f, "Message[Header: {}|Questions: {}|Answers: {}|Authorities: {}|Additional: {}]", self.header, self.questions.len(), self.answers.len(), self.authorities.len(), self.additional.len())?;
         for q in &self.questions {
-            write!(f, "Question: {}", q)?;
+            writeln!(f, "Question: {}", q)?;
         }
         for a in &self.answers {
-            write!(f, "Answer: {}", a)?;
+            writeln!(f, "Answer: {}", a)?;
+        }
+        for a in &self.authorities {
+            writeln!(f, "Authority: {}", a)?;
+        }
+        for a in &self.additional {
+            writeln!(f, "Additional: {}", a)?;
         }
         Ok(())
     }
@@ -208,8 +279,8 @@ struct DnsHeader {
     truncation: bool, // TC
     recursion_desired: bool, // RD
     recursion_available: bool, // RA
-    reserved: u8, // Z
-    response_code: u8, // RCODE
+    reserved: u8, // Z - 3 bits in RFC1035, but this shows the nuance with other specs: https://unix.stackexchange.com/a/591345
+    response_code: RCode, // RCODE
     question_count: u16, // QDCOUNT
     answer_record_count: u16, // ANCOUNT
     authority_record_count: u16, // NSCOUNT
@@ -259,8 +330,8 @@ impl DnsHeader {
         let truncation = (bytes[2] & 0b0000_0010) == 0b0000_0010;
         let recursion_desired = (bytes[2] & 0b0000_0001) == 0b0000_0001;
         let recursion_available = (bytes[3] & 0b1000_0000) == 0b1000_0000;
-        let reserved = (bytes[3] >> 4) & 0b0000_0111;
-        let response_code = bytes[3] & 0b0000_1111;
+        let reserved = (bytes[3] & 0b0111_0000) >> 4;
+        let response_code = RCode::from_byte(bytes[3] & 0b0000_1111)?;
         // counts
         let question_count = u16::from_be_bytes([bytes[4], bytes[5]]);
         let answer_record_count = u16::from_be_bytes([bytes[6], bytes[7]]);
@@ -296,7 +367,7 @@ impl DnsHeader {
         // C = Authoritative Answer
         // D = Truncation
         // E = Recursion Desired
-        result[2] = if self.qr_indicator == QR::Response { 0b1000_0000 } else { 0 };
+        result[2] = self.qr_indicator.value() << 7;
         result[2] |= self.opcode.value() << 3;
         result[2] |= if self.authoritative_answer { 0b0000_0100 } else { 0 };
         result[2] |= if self.truncation { 0b0000_0010 } else { 0 };
@@ -304,7 +375,7 @@ impl DnsHeader {
 
         result[3] = if self.recursion_available { 0b1000_0000 } else { 0 };
         result[3] |= self.reserved << 4;
-        result[3] |= self.response_code;
+        result[3] |= self.response_code.value();
 
         result[4..6].copy_from_slice(&self.question_count.to_be_bytes());
         result[6..8].copy_from_slice(&self.answer_record_count.to_be_bytes());
@@ -317,7 +388,7 @@ impl DnsHeader {
 
 impl Display for DnsHeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Header[{}|{}|{}|Authoritative Answer: {}|Truncation: {}|Recursion Desired: {}|Recursion Available: {}|Reserved: {}|Response Code: {}|Question Count: {}|Answer Record Count: {}|Authority Record Count: {}|Additional Record Count: {}]",
+        write!(f, "Header[ID: {}|QR: {}|OPCODE: {}|AA: {}|TC: {}|RD: {}|RA: {}|Z: {}|RCODE: {}|QDCOUNT: {}|ANCOUNT: {}|NSCOUNT: {}|ARCOUNT: {}]",
                self.packet_id, self.qr_indicator, self.opcode, self.authoritative_answer, self.truncation, self.recursion_desired, self.recursion_available, self.reserved, self.response_code, self.question_count, self.answer_record_count, self.authority_record_count, self.additional_record_count)
     }
 }
@@ -330,10 +401,6 @@ struct DnsQuestion {
 }
 
 impl DnsQuestion {
-    fn new(name: Vec<String>, record_type: u16, record_class: u16) -> DnsQuestion {
-        DnsQuestion { name, record_type, record_class }
-    }
-
     /// Parses a DNS question from a byte slice
     ///
     /// Returns the parsed question and the number of bytes processed
@@ -428,7 +495,7 @@ impl DnsResourceRecord {
 
 impl Display for DnsResourceRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RR[{}|{}|{}|{}|{}]", self.name.join("."), self.record_type, self.class, self.ttl, self.data_length)
+        write!(f, "RR[NAME: {}|TYPE: {}|CLASS: {}|TTL: {}|RDLENGTH: {}|RDATA: {:x?}]", self.name.join("."), self.record_type, self.class, self.ttl, self.data_length, self.data)
     }
 }
 
@@ -438,9 +505,9 @@ fn create_response(message: DnsMessage) -> Result<DnsMessage, DnsError> {
     response.header.qr_indicator = QR::Response;
 
     if message.header.opcode == OpCode::Query {
-        response.header.response_code = 0;
+        response.header.response_code = RCode::NoError;
     } else {
-        response.header.response_code = 4;
+        response.header.response_code = RCode::NotImplemented;
     }
     for question in message.questions.iter() {
         let answer = DnsResourceRecord::new(
@@ -480,7 +547,7 @@ fn main() {
                             break;
                         }
                     };
-                    println!("Received Message \"{}\" in {} bytes", message, consumed);
+                    println!("Received Message from {} bytes:\n {}", consumed, message);
                     bytes_processed += consumed;
 
                     if message.header.qr_indicator == QR::Query && message.header.question_count > 0 {
@@ -544,7 +611,7 @@ fn get_labels(bytes: &[u8], start: usize) -> Result<(Vec<String>, usize), DnsErr
 
 #[cfg(test)]
 mod tests {
-    use crate::{get_labels, DnsResourceRecord, DnsQuestion, DnsError};
+    use crate::{get_labels, DnsError, DnsQuestion, DnsResourceRecord};
 
     #[test]
     fn testing_representation() {
